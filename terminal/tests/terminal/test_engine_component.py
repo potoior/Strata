@@ -239,6 +239,62 @@ class Integrity(unittest.TestCase):
             ec.resolve(self.root, backend="cuda", runtime="1", target=PC)
 
 
+class FullVerifyCache(unittest.TestCase):
+    """(#7622) A start expands the same component reference several times, and every expand verified every installed copy
+    again — 13 full passes over a 1,050-file package in the issue. The file cache the quick path has had since #6278 now
+    serves full verifications too: the structural checks (missing, regular file, inside the folder, the manifest's size)
+    still run on every pass, and a file whose size or modification time changed is read again."""
+
+    def setUp(self):
+        speak_about_pc(self)
+        ec._HASHED_OK.clear()
+        self.addCleanup(ec._HASHED_OK.clear)
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.addCleanup(self.dir.cleanup)
+        self.folder = make_package(self.root, extra={f"part-{i:02}.bin": bytes([i]) * 8 for i in range(80)})
+        self.component = ec.read_manifest(self.folder)
+
+    def hashed(self):
+        """Run one full verification and return the files whose bytes were actually read."""
+        real, reads = ec._sha256, []
+        def counting(path):
+            reads.append(path)
+            return real(path)
+        patch = mock.patch.object(ec, "_sha256", counting)
+        patch.start()
+        self.addCleanup(patch.stop)
+        ec.verify(self.component, full=True)
+        return reads
+
+    def test_the_second_full_verification_of_the_same_process_reads_nothing(self):
+        first = self.hashed()
+        self.assertEqual(len(first), len(self.component.files), "once per file on the first pass")
+        self.assertGreater(len(first), 64, "a package with more files than the old cap must not be re-hashed whole")
+        self.assertEqual(self.hashed(), [], "answered by size and time, not by reading the bytes again")
+
+    def test_a_file_that_changes_in_the_same_process_is_read_again_and_refused(self):
+        self.hashed()
+        lib = next(p for p in self.folder.iterdir() if "cudart" in p.name)
+        lib.write_bytes(b"Z" * lib.stat().st_size)                       # same size, other bytes
+        os.utime(lib, ns=(1_234_567_890 * 10 ** 9,) * 2)                 # a modification time that differs on every filesystem
+        with self.assertRaisesRegex(ec.IntegrityProblem, "SHA-256"):
+            ec.verify(self.component, full=True)
+
+    def test_a_file_that_changes_size_is_refused_before_any_hashing(self):
+        self.hashed()
+        lib = next(p for p in self.folder.iterdir() if "cudart" in p.name)
+        lib.write_bytes(b"short")
+        with self.assertRaisesRegex(ec.IntegrityProblem, "bytes, the manifest says"):
+            ec.verify(self.component, full=True)
+
+    def test_a_file_deleted_between_checks_is_still_reported_missing(self):
+        self.hashed()
+        next(p for p in self.folder.iterdir() if "cudart" in p.name).unlink()
+        with self.assertRaisesRegex(ec.IntegrityProblem, "is missing"):
+            ec.verify(self.component, full=True)
+
+
 class Where(unittest.TestCase):
     def setUp(self):
         speak_about_pc(self)

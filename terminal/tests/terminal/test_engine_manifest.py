@@ -156,7 +156,11 @@ class Manifest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(package_engine.main(["--verify", str(folder)]), 0)
         self.assertIn(package_engine.package_sha256(folder), out.getvalue())
-        (folder / LIB).write_bytes(b"x" * (folder / LIB).stat().st_size)
+        lib = folder / LIB
+        lib.write_bytes(b"x" * lib.stat().st_size)
+        # a change the file cache sees (#7622): the corrupted library has the same size, so its modification time is
+        # moved the way a real writer's would be — two writes must not land on one filesystem timestamp tick
+        os.utime(lib, ns=(lib.stat().st_atime_ns, lib.stat().st_mtime_ns + 5_000_000_000))
         with contextlib.redirect_stdout(out):
             self.assertEqual(package_engine.main(["--verify", str(folder)]), 1)
 

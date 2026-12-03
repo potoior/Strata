@@ -44,12 +44,15 @@ class QuickCheckReadsTheEntrypointOnce(unittest.TestCase):
         os.utime(exe, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
         self.assertFalse(ec.status(self.root)["usable"])
 
-    def test_a_start_still_reads_every_file(self):
+    def test_a_start_reads_every_file_once_per_process(self):
+        # (#7622) a start expands the same component reference several times and used to re-read every file of every
+        # installed copy on each expansion; the read is once per process now, and a file that changed (another size
+        # or modification time) is read again — FullVerifyCache in test_engine_component.py checks that side.
         real = ec._sha256
         with mock.patch.object(ec, "_sha256", side_effect=real) as sha:
             for _ in range(3):
                 ec.resolve(self.root, full=True)
-        self.assertEqual(sha.call_count, 3 * 3)                      # entrypoint, runtime library and BUILD.json, each time
+        self.assertEqual(sha.call_count, 3)                          # entrypoint, runtime library and BUILD.json, once for the process
 
 
 class WizardKeysDoNotReadTheEngine(Base):

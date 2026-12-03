@@ -439,14 +439,20 @@ def _hash_settled(path: Path, digest: str) -> str | None:
 
 #: Files (path, size, modification time in ns, recorded SHA-256) whose content was read in this process and matched. The quick check a listing makes
 #: hashes the engine's entrypoint (170 MB on Windows CUDA); the setup screens asked about the engine on every key and read it every time, which is
-#: what made `strata launch` take seconds per key on a PC with a slow disk or a virus checker (#6278, #5940). A file that changed has another size or
-#: time and is read again; `full=True` (a start) never uses this.
+#: what made `strata launch` take seconds per key on a PC with a slow disk or a virus checker (#6278, #5940). A full verification (a start) uses it
+#: too (#7622): one start expands the same component reference several times, and each expand re-verified every installed copy; the structural
+#: checks (missing, regular file, inside the folder, the manifest's size) still run on every pass, and a file that changed has another size or time
+#: and is read again.
 _HASHED_OK: set = set()
+#: Big enough that a package's files all fit: a 1,050-file engine package would clear the old cap of 64 mid-verify and be re-hashed whole (#7622).
+_HASHED_OK_MAX = 8192
 
 
 def verify(component: EngineComponent, *, full: bool = False) -> None:
     """Raise IntegrityProblem unless the files are what the manifest says. `full` hashes every file; without it only
-    the entrypoint is hashed (sizes are always checked), once per file as it is on disk (see _HASHED_OK)."""
+    the entrypoint is hashed (sizes are always checked). A file this process already read and matched is checked by its
+    size and time alone, whatever the mode (see _HASHED_OK): the structural checks still run, only the byte read is
+    saved (#6278, #7622)."""
     # extended-length paths: under a long user name an AMD engine's files pass 259 characters, which Windows (long paths off)
     # reports as "missing" for an ordinary path
     folder = longpath.long_path(component.root)
@@ -465,13 +471,13 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
             raise IntegrityProblem(f"{rel} is {info.st_size} bytes, the manifest says {size}")
         if full or rel == component.entrypoint:
             seen = (str(target), info.st_size, info.st_mtime_ns, digest)
-            if not full and seen in _HASHED_OK:
-                continue                           # the quick check a listing makes: this very file was read and matched a moment ago (#6278)
+            if seen in _HASHED_OK:
+                continue                           # this very file was read and matched in this process, and its size and time have not changed since (#6278, #7622)
             actual = _hash_settled(target, digest)
             if actual != digest:
                 raise IntegrityProblem(f"{rel} does not match its recorded SHA-256 (expected {digest[:12]}, "
                                        f"found {actual[:12] if actual else 'unreadable'})")
-            if len(_HASHED_OK) >= 64:
+            if len(_HASHED_OK) >= _HASHED_OK_MAX:
                 _HASHED_OK.clear()
             _HASHED_OK.add(seen)
     if os.name != "nt" and not os.access(component.exe, os.X_OK):
